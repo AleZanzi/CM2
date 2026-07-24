@@ -1,6 +1,6 @@
 ## CM<sup>2</sup>: a Cloud Monetary Cost Model for Document-Based NoSQL Databases
 
-A work by *Matteo Francia, Enrico Gallinucci, Matteo Golfarelli, Alessandra Lumini* (all from the University of Bologna, Italy), submitted to the VLDB Journal.
+A work by *Matteo Francia, Enrico Gallinucci, Matteo Golfarelli, Alessandra Lumini* (all from the University of Bologna, Italy), submitted to the Journal of Big Data.
 
 ### Repository structure
 
