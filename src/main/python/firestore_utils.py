@@ -1,5 +1,6 @@
 import math
 import networkx as nx
+from resources.firestore_real_schema import *
 
 '''
 MAIN PAPER FUNCTIONS
@@ -92,24 +93,20 @@ UTILS
 
 def firestoreDocumentNameSize(domain, pm, c):
     """
-    Stima la dimensione del nome del documento Firestore.
-    Ipotesi: document ID derivato dalla chiave primaria.
+    Dimensione del nome del documento (regola ufficiale Firestore):
+        (collection ID + 1) + (document ID + 1) + 16
+    Il document ID reale e' lungo pm["doc_id_len"] caratteri (default 24, ObjectId).
     """
-    root = getRootOfColl(c[1])
+    collection_id = collectionId(c[0])
+    doc_id_len = pm.get("doc_id_len", DOC_ID_LEN)
+    return firestoreStringSize(collection_id) + (doc_id_len + 1) + 16
 
-    pk_name = getPkOfEntity(domain, root)
-    pk = domain["entities"][root]["attr"][pk_name]
 
-    collection_id_size = firestoreStringSize(c[0])
-
-    # Stima della lunghezza media dell'ID stringa.
-    # Può essere sovrascritta con pm["doc_id_avg_bytes"].
-    doc_id_size = pm.get(
-        "doc_id_avg_bytes",
-        {}
-    ).get(c[0], pk["len"] + 1)
-
-    return collection_id_size + doc_id_size + 16
+def collectionId(name):
+    """Da nome del modello (c_alpha_1) a ID reale della collezione (alpha_1)."""
+    if name in COLLECTION_IDS:
+        return COLLECTION_IDS[name]
+    return name[2:] if name.startswith("c_") else name
 
 
 def pretty_size(size_in_bytes):
@@ -125,11 +122,10 @@ def pretty_size(size_in_bytes):
         size_gb = size_in_bytes / (1000 ** 3)
         return f"{size_gb:.2f} GB"
     
-def serialize_value(val):
-    return val*0.5
+def pretty_gib(size_in_bytes):
+    """Dimensione in GiB (1024^3), come la mostra la console Firestore."""
+    return f"{size_in_bytes / 1024 ** 3:.2f} GiB"
 
-def compress_list(val):
-    return val*0.5
 
 # Cardenas funtion
 def cardenas_function(n1,n2):
@@ -377,60 +373,216 @@ def attSize(pm, a_key, a_val, n):
     return field_name_size + n * value_size
 
 
-def getDocSpaceForEntity(domain, pm, c, e, n, indexes, key_prefix="", log=False):
-    docSize = 0
-    # if(log): 
-    #     print(f"getDocSpace {e} {n}")
-    for a in domain["entities"][e]["attr"].keys():
-        docSize += attSize(pm, key_prefix+a, domain["entities"][e]["attr"][a], 1)
-        if(log): 
-            printn = 1 if e==getRootOfColl(c[1]) else n
-            print(f"{a}\t{printn}\t{len(key_prefix+a)*pm['str']}\t{domain['entities'][e]['attr'][a]['len']*pm[domain['entities'][e]['attr'][a]['type']]}\t1")
+# ---------------------------------------------------------------------------
+# STORAGE FIRESTORE (Standard edition)
+#
+# Regole ufficiali (docs "Storage size calculations"):
+#   stringa            = byte UTF-8 + 1          (anche nomi di campo e ID)
+#   numero / timestamp = 8     booleano = 1
+#   mappa              = come un documento (somma di nome campo + valore dei sottocampi)
+#   array              = somma dei valori
+#   nome documento     = (collection ID + 1) + (document ID + 1) + 16
+#   documento          = nome documento + campi (nome + valore) + 32
+#   index entry singola    = nome doc + nome campo + valore + 32
+#   index entry composita  = nome doc + valori (senza nomi di campo) + 32
+#   i valori indicizzati sono troncati a 1500 byte
+#
+# Indici automatici (doc "Index types"):
+#   campo scalare : 1 entry ASC + 1 entry DESC
+#   array         : 1 ASC + 1 DESC sull'array intero + 1 array-contains per elemento
+#   mappa         : 1 ASC + 1 DESC sulla mappa intera + ricorsione sui sottocampi
+#   esenzione su un campo mappa/array => vale anche per i sottocampi
+# ---------------------------------------------------------------------------
 
-    if get_children_of_e_in_c(e, c[1]):
-        for e_nested in get_children_of_e_in_c(e, c[1]):
-            # if(log): 
-            #     print(f"{e_nested} {relInst(domain, 1, e, e_nested)}")
-            size = getDocSpaceForEntity(domain, pm, c, e_nested, math.ceil(relInst(domain, 1, e, e_nested)), indexes, domain["entities"][e_nested]["name"], log)
-            docSize += size
-            # if(log): 
-            #     print(f"extend to {math.ceil(relInst(domain, 1, e, e_nested))} instances of {e_nested}: {size}")
+INDEX_VALUE_MAX_BYTES = 1500
 
-    if e == getRootOfColl(c[1]):
-        docSize += pm["docOverhead"]
-        docSize += firestoreDocumentNameSize(domain, pm, c)
-        docSizeMainAttr = docSize
-        # Create fields for indexes on nested attributes
-        if indexes is not None and c[0] in indexes:
-            for na in indexes[c[0]]["nestedAttrs"]:
-                a = domain["entities"][na[0]]["attr"][na[1]]
-                nr = math.ceil(relInst(domain, 1, e, na[0]))
-                docSize += compress_list(attSize(pm, key_prefix+"list"+na[1], a, nr))
-                if(log):
-                    print(f"{'list' + na[1]}\t1\t{len(key_prefix+'list' + na[1])}\t{(int)((attSize(pm, key_prefix+'list' + na[1], a, nr) - len(key_prefix+'list' + na[1])) / nr)}\t{nr}")
-        # docSizeExtraAttr = docSize - docSizeMainAttr
-        # if(log): 
-        #     print(f"** Doc size {e} is {docSize} ({docSizeMainAttr}+{docSizeExtraAttr}), given {n} it totals to {docSize * n}")    
-        # return (docSize * n, docSizeMainAttr * n, docSizeExtraAttr * n, docSize, docSizeMainAttr, docSizeExtraAttr)
-        return serialize_value(docSize) * n
-    else:
-        return docSize * n
+# Byte aggiunti per ogni mappa (anche gli elementi di un array di mappe).
+# 0 = la mappa pesa solo la somma dei suoi campi; 32 = trattata come un documento.
+MAP_OVERHEAD_BYTES = 0
+
+
+def resolveAttr(domain, e, a):
+    """Se l'attributo e' una chiave esterna, restituisce l'attributo referenziato
+    (tipo e lunghezza del valore sono quelli della chiave primaria di destinazione)."""
+    att = domain["entities"][e]["attr"][a]
+    if att.get("fk"):
+        for r in domain["relationships"].values():
+            if r["to"] == e and r["toAtt"] == a:
+                return domain["entities"][r["from"]]["attr"][r["fromAtt"]]
+    return att
+
+
+def _distinctListLen(domain, e_orig, e_att, a, n_inst):
+    """Elementi di una lista piatta di (e_att, a) a partire da n_inst istanze."""
+    card_a = domain["entities"][e_att]["attr"][a]["card"]
+    if card_a >= domain["entities"][e_att]["card"]:
+        return n_inst                                   # attributo univoco: nessun duplicato
+    return cardenas_function(n_inst, card_a)            # attributo con pochi valori distinti
+
+
+def buildEntityFields(domain, pm, c, e, is_root, nestedAttrs):
+    """
+    Costruisce l'albero dei campi reali del documento (o della mappa) dell'entita' e.
+    Nodi:
+      scalar    {"name","kind","value"}
+      array     {"name","kind","count","elem"}              (lista piatta di scalari)
+      map       {"name","kind","children"}
+      array_map {"name","kind","count","children"}
+    """
+    fields = {}
+    for a in domain["entities"][e]["attr"]:
+        name = ATTR_NAMES.get((e, a), a)
+        fields[name] = {"name": name, "kind": "scalar",
+                        "value": firestoreValueSize(pm, resolveAttr(domain, e, a))}
+
+    if not is_root and pm.get("nested_id", True):  # le entita' annidate portano anche il loro _id (ObjectId)
+        fields["_id"] = {"name": "_id", "kind": "scalar",
+                         "value": firestoreValueSize(pm, {"type": "str", "len": pm.get("doc_id_len", DOC_ID_LEN)})}
+
+    for e_n in (get_children_of_e_in_c(e, c[1]) or []):
+        key = NESTED_NAMES[e_n]
+        children = list(buildEntityFields(domain, pm, c, e_n, False, nestedAttrs).values())
+        directions = [d for _, d in find_relationship_path(domain, e, e_n)]
+        if "to-many" in directions:
+            fields[key] = {"name": key, "kind": "array_map",
+                           "count": relInst(domain, 1, e, e_n), "children": children}
+        else:
+            fields[key] = {"name": key, "kind": "map", "children": children}
+
+    if is_root:      # liste piatte per indicizzare gli attributi annidati
+        for (e_att, a) in nestedAttrs:
+            name = LIST_NAMES.get((e_att, a), "list" + a[0].upper() + a[1:])
+            n_inst = relInst(domain, 1, e, e_att)
+            count = _distinctListLen(domain, e, e_att, a, n_inst) if pm.get("list_distinct", True) else n_inst
+            fields[name] = {"name": name, "kind": "array", "count": count,
+                            "elem": firestoreValueSize(pm, resolveAttr(domain, e_att, a))}
+    return fields
+
+
+def buildDocFields(domain, pm, c, indexes):
+    nested = (indexes or {}).get(c[0], {}).get("nestedAttrs", [])
+    return list(buildEntityFields(domain, pm, c, getRootOfColl(c[1]), True, nested).values())
+
+
+def nodeValueSize(n):
+    """Dimensione del solo valore del nodo (senza il nome del campo)."""
+    if n["kind"] == "scalar":
+        return n["value"]
+    if n["kind"] == "array":
+        return n["count"] * n["elem"]
+    inner = sum(nodeSize(ch) for ch in n["children"]) + MAP_OVERHEAD_BYTES
+    return inner * n["count"] if n["kind"] == "array_map" else inner
+
+
+def nodeSize(n):
+    """Nome del campo + valore."""
+    return firestoreStringSize(n["name"]) + nodeValueSize(n)
+
+
+def getSingleDocSpace(domain, pm, c, indexes, log=False):
+    nodes = buildDocFields(domain, pm, c, indexes)
+    name_size = firestoreDocumentNameSize(domain, pm, c)
+    fields_size = sum(nodeSize(n) for n in nodes)
+    if log:
+        print(f"{c[0]}: nome doc {name_size} + campi {fields_size:.1f} + 32")
+        _printNodes(nodes)
+    return name_size + fields_size + pm.get("docOverhead", 32)
+
+
+def _printNodes(nodes, indent=0):
+    for n in nodes:
+        extra = f" x{n['count']:.2f}" if "count" in n else ""
+        print(f"{' ' * indent}{n['name']} [{n['kind']}{extra}] = {nodeSize(n):.1f} B")
+        if "children" in n:
+            _printNodes(n["children"], indent + 2)
+
 
 def getDocSpace(domain, pm, c, indexes, log=False):
     cr = getRootOfColl(c[1])
     return getSingleDocSpace(domain, pm, c, indexes, log=log) * domain["entities"][cr]["card"]
 
-def getSingleDocSpace(domain, pm, c, indexes, log=False):
-    return getDocSpaceForEntity(domain, pm, c, getRootOfColl(c[1]), 1, indexes, log=log)
+
+def _isExempt(path, exemptions):
+    return any(path == x or path.startswith(x + ".") for x in exemptions)
+
+
+def getSingleFieldIndexRows(domain, pm, c, indexes):
+    """Indici automatici (meno le esenzioni). Righe: (etichetta, entry per doc, byte per entry)."""
+    nodes = buildDocFields(domain, pm, c, indexes)
+    docname = firestoreDocumentNameSize(domain, pm, c)
+    exemptions = (indexes or {}).get(c[0], {}).get("exemptions", [])
+    cap = lambda v: min(v, INDEX_VALUE_MAX_BYTES)
+    ix_overhead = pm.get("index_entry_overhead", 32)   # 32 = valore ufficiale; 64 = calibrato sul database reale
+    rows = []
+
+    def entry(path, value):          # una index entry a campo singolo
+        return docname + firestoreStringSize(path) + cap(value) + ix_overhead
+
+    def walk(nodes, prefix):
+        for n in nodes:
+            path = prefix + n["name"]
+            if _isExempt(path, exemptions):
+                continue
+            if n["kind"] == "scalar":
+                rows.append((f"{path} ASC+DESC", 2, entry(path, n["value"])))
+            elif n["kind"] == "array":
+                rows.append((f"{path} ASC+DESC (array intero)", 2, entry(path, nodeValueSize(n))))
+                rows.append((f"{path} array-contains", n["count"], entry(path, n["elem"])))
+            elif n["kind"] == "map":
+                rows.append((f"{path} ASC+DESC (mappa intera)", 2, entry(path, nodeValueSize(n))))
+                walk(n["children"], path + ".")
+            else:  # array_map: array intero + un array-contains per elemento (mappa); sottocampi non indicizzati
+                elem = sum(nodeSize(ch) for ch in n["children"]) + MAP_OVERHEAD_BYTES
+                rows.append((f"{path} ASC+DESC (array intero)", 2, entry(path, nodeValueSize(n))))
+                rows.append((f"{path} array-contains", n["count"], entry(path, elem)))
+
+    walk(nodes, "")
+    return rows
+
+
+def _findNode(nodes, path):
+    cur, node = nodes, None
+    for part in path.split("."):
+        node = next((n for n in cur if n["name"] == part), None)
+        if node is None:
+            raise KeyError(f"Campo '{path}' non trovato nel documento")
+        cur = node.get("children", [])
+    return node
+
+
+def getCompositeIndexRows(domain, pm, c, indexes):
+    """Indici compositi manuali. Righe: (etichetta, entry per doc, byte per entry)."""
+    nodes = buildDocFields(domain, pm, c, indexes)
+    docname = firestoreDocumentNameSize(domain, pm, c)
+    rows = []
+    for ix in (indexes or {}).get(c[0], {}).get("composite", []):
+        values, n_entries = 0, 1
+        for path, mode in ix:
+            node = _findNode(nodes, path)
+            if mode == "AC":                      # una entry per elemento dell'array
+                values += min(node["elem"], INDEX_VALUE_MAX_BYTES)
+                n_entries *= node["count"]
+            else:
+                values += min(nodeValueSize(node), INDEX_VALUE_MAX_BYTES)
+        label = ", ".join(f"{p} {m}" for p, m in ix)
+        rows.append((f"COMPOSITO ({label})", n_entries, docname + values + pm.get("index_entry_overhead", 32)))
+    return rows
+
+
+def getIxBreakdown(domain, pm, c, indexes):
+    cr = getRootOfColl(c[1])
+    card = domain["entities"][cr]["card"]
+    rows = getSingleFieldIndexRows(domain, pm, c, indexes) + getCompositeIndexRows(domain, pm, c, indexes)
+    return [(lbl, n, size, n * size * card) for (lbl, n, size) in rows]
+
 
 def getIxSpace(domain, pm, c, indexes, log=False):
-    totIxSpace = 0
-    if(log): 
-        print(f"** COLLECTION {c[0]}")
-    for ix in indexes[c[0]]["IX"]:
-        singleEntrySpace, ixSpace, _ = getSingleIxSpace(domain, pm, c, ix, log=log)
-        totIxSpace += ixSpace
-    return totIxSpace
+    rows = getIxBreakdown(domain, pm, c, indexes)
+    if log:
+        print(f"** COLLECTION {c[0]}\nindice\tentry/doc\tbyte/entry\ttotale")
+        for lbl, n, size, tot in rows:
+            print(f"{lbl}\t{n:.2f}\t{size:.1f}\t{pretty_size(tot)}")
+    return sum(r[3] for r in rows)
 
 
 def getSingleIxSpace(domain, pm, c, ix, log=False):
